@@ -1,0 +1,91 @@
+{
+  "manifestVersion": 2,
+  "id": "magpie-image-bridge",
+  "name": "Magpie 3425 生图桥接",
+  "version": "0.1.0",
+  "description": "桥接本地 Magpie 网关（默认 http://127.0.0.1:3425）的生图能力，支持自动发现全量生图模型并在设置页自定义网关地址与 API Key。",
+  "entry": "index.js",
+  "icon": "assets/icon.svg",
+  "minAppVersion": "0.1013.0",
+  "capabilities": ["app/media.provide"],
+  "network": {
+    "allowLocalhost": true,
+    "allowedHosts": ["127.0.0.1", "localhost"],
+    "methods": ["POST", "GET"],
+    "defaultTimeoutMs": 120000,
+    "maxResponseBytes": 33554432
+  },
+  "contributes": {
+    "settings": {
+      "title": "Magpie 3425 生图桥接",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "baseUrl": {
+            "type": "string",
+            "title": "Magpie 本地网关地址",
+            "description": "默认指向本地 3425 网关（http://127.0.0.1:3425），可按需修改端口或本机地址；支持 localhost 或 127.0.0.1，也兼容末尾 /v1beta 或 /v1。",
+            "default": "http://127.0.0.1:3425"
+          },
+          "apiKey": {
+            "type": "string",
+            "title": "Magpie API Key",
+            "description": "可在 Magpie 设置中复制网关访问密钥填入此处。默认为空；留空时仅尝试使用宿主传入的凭据，不读取全局文件。",
+            "default": ""
+          }
+        }
+      }
+    },
+    "providers": [
+      {
+        "id": "magpie-image-bridge",
+        "displayName": "Magpie (3425 生图)",
+        "authType": "none",
+        "capabilities": {
+          "media": {
+            "imageGeneration": {
+              "models": [
+                {
+                  "id": "gemini-3.1-flash-image",
+                  "displayName": "Gemini 3.1 Flash Image",
+                  "protocolId": "magpie-3425-image",
+                  "inputs": ["text", "image"],
+                  "outputs": ["image"],
+                  "supportsEdit": true,
+                  "modes": [
+                    { "id": "text2image", "label": "文生图", "parameterSchema": { "type": "object", "properties": {} }, "inputLimits": { "referenceImages": { "min": 0, "max": 0 } } },
+                    { "id": "image2image", "label": "参考图生图", "parameterSchema": { "type": "object", "properties": {} }, "inputLimits": { "referenceImages": { "min": 1, "max": 14 } } }
+                  ]
+                },
+                {
+                  "id": "gemini-3-pro-image",
+                  "displayName": "Gemini 3 Pro Image",
+                  "protocolId": "magpie-3425-image",
+                  "inputs": ["text", "image"],
+                  "outputs": ["image"],
+                  "supportsEdit": true,
+                  "modes": [
+                    { "id": "text2image", "label": "文生图", "parameterSchema": { "type": "object", "properties": {} }, "inputLimits": { "referenceImages": { "min": 0, "max": 0 } } },
+                    { "id": "image2image", "label": "参考图生图", "parameterSchema": { "type": "object", "properties": {} }, "inputLimits": { "referenceImages": { "min": 1, "max": 14 } } }
+                  ]
+                },
+                {
+                  "id": "gemini-2.5-flash-image",
+                  "displayName": "Gemini 2.5 Flash Image",
+                  "protocolId": "magpie-3425-image",
+                  "inputs": ["text", "image"],
+                  "outputs": ["image"],
+                  "supportsEdit": true,
+                  "modes": [
+                    { "id": "text2image", "label": "文生图", "parameterSchema": { "type": "object", "properties": {} }, "inputLimits": { "referenceImages": { "min": 0, "max": 0 } } },
+                    { "id": "image2image", "label": "参考图生图", "parameterSchema": { "type": "object", "properties": {} }, "inputLimits": { "referenceImages": { "min": 1, "max": 3 } } }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    ]
+  }
+}
