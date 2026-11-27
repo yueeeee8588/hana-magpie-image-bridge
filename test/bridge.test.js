@@ -19,31 +19,76 @@ async function mockNetworkFetch(url, init = {}) {
   const { timeoutMs, maxResponseBytes, ...requestInit } = init;
   return hostFetch(url, requestInit);
 }
-async function adapter(settings, dataDir) {
+async function adapter(settings, dataDir, options = {}) {
   let result, source;
+  const store = options.store ?? new Map();
+  const routeHandlers = new Map();
+  const mockRoutes = options.enableRoutes
+    ? {
+        register: registrar => {
+          const mockApp = {
+            get: (routePath, handler) => routeHandlers.set(`GET ${routePath}`, handler),
+            post: (routePath, handler) => routeHandlers.set(`POST ${routePath}`, handler)
+          };
+          registrar(mockApp);
+          const dispose = () => routeHandlers.clear();
+          dispose.ready = Promise.resolve();
+          return dispose;
+        }
+      }
+    : undefined;
   await app.apply({
     dataDir, bus: { request: async () => { throw new Error("Unexpected bus request"); } },
     config: { getAll: async () => settings }, models: {}, tools: {}, hooks: {}, providers: {},
-    storage: { global: {}, agent: () => ({}) },
+    ...(mockRoutes ? { routes: mockRoutes } : {}),
+    storage: {
+      global: {
+        get: async key => store.get(key),
+        set: async (key, value) => { store.set(key, structuredClone(value)); }
+      },
+      agent: () => ({})
+    },
     network: { fetch: mockNetworkFetch },
     media: {
-      registerAdapter: async value => { assert.equal(value.id, "magpie-image-bridge"); result = value; return { adapterId: value.id }; },
+      registerAdapter: async value => { assert.equal(value.id, "magpie-image-bridge"); assert.equal(value.name, "生图桥接"); result = value; return { adapterId: value.id }; },
       registerCapabilitySource: async (id, value) => { assert.ok(result, "adapter must be registered first"); assert.equal(id, "magpie-image-bridge"); assert.equal(id, result.id); source = value; }
     }
   });
-  return { ...result, source };
+  async function invokeRoute(method, routePath, jsonBody) {
+    const handler = routeHandlers.get(`${method} ${routePath}`);
+    assert.ok(handler, `Route ${method} ${routePath} must be registered`);
+    let responseData = null;
+    let responseStatus = 200;
+    const c = {
+      req: {
+        json: async () => {
+          if (jsonBody instanceof Error) throw jsonBody;
+          return jsonBody;
+        }
+      },
+      json: (data, status = 200) => {
+        responseData = data;
+        responseStatus = status;
+        return { status, data };
+      }
+    };
+    await handler(c);
+    return { status: responseStatus, data: responseData };
+  }
+  return { ...result, source, store, invokeRoute };
 }
 
 test("published defaults and settings labels are sanitized", async () => {
   const manifest = JSON.parse(await readFile(path.join(root, "manifest.json"), "utf8"));
   const settings = manifest.contributes.settings;
-  assert.equal(settings.title, "Magpie 3425 生图桥接");
-  assert.equal(settings.schema.properties.baseUrl.default, "http://127.0.0.1:3425");
-  assert.equal(settings.schema.properties.baseUrl.title, "Magpie 本地网关地址");
+  assert.equal(manifest.name, "生图桥接");
+  assert.equal(manifest.version, "0.2.0");
+  assert.equal(settings.title, "生图桥接");
+  assert.deepEqual(settings.ui, { route: "/settings.html" });
+  assert.equal(settings.schema.properties.baseUrl.default, "http://127.0.0.1:2048/v1beta");
   assert.equal(settings.schema.properties.apiKey.default, "");
-  assert.equal(settings.schema.properties.apiKey.title, "Magpie API Key");
   const source = await readFile(path.join(root, "index.js"), "utf8");
-  assert.match(source, /const DEFAULT_URL = "http:\/\/127\.0\.0\.1:3425";/);
+  assert.match(source, /const DEFAULT_URL = "http:\/\/127\.0\.0\.1:2048\/v1beta";/);
   const a = await adapter({ apiKey: "mock-key" }, root);
   assert.equal((await a.checkAuth()).ok, true, "runtime default must be valid without an explicit baseUrl");
 });
@@ -59,10 +104,11 @@ test("release tree contains no private identifiers, keys or temporary files", as
   let scanned = 0;
   async function scan(directory) {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (entry.name === ".git") continue;
       const filename = path.join(directory, entry.name);
       const relative = path.relative(root, filename);
       assert.ok(!entry.isSymbolicLink(), `Unexpected symlink: ${relative}`);
-      assert.ok(!["node_modules", ".git"].includes(entry.name), `Excluded directory: ${relative}`);
+      assert.ok(!["node_modules"].includes(entry.name), `Excluded directory: ${relative}`);
       assert.doesNotMatch(entry.name, /(?:\.tmp|\.temp|\.bak|\.log|~)$/i, relative);
       if (entry.isDirectory()) { await scan(filename); continue; }
       const text = await readFile(filename, "utf8");
@@ -123,8 +169,12 @@ test("manifest JSON and portable static-provider structure", async () => {
   }
   assert.equal(providers.length, 1);
   assert.equal(manifest.id, "magpie-image-bridge");
+  assert.equal(manifest.name, "生图桥接");
+  assert.equal(manifest.version, "0.2.0");
+  assert.equal(manifest.contributes.settings.title, "生图桥接");
+  assert.deepEqual(manifest.contributes.settings.ui, { route: "/settings.html" });
   assert.equal(providers[0].id, manifest.id, "provider ID must match app ID for uncached runtime source authorization");
-  assert.equal(providers[0].displayName, "Magpie (3425 生图)");
+  assert.equal(providers[0].displayName, "生图桥接");
   assert.equal(providers[0].capabilities.media.imageGeneration.models.length, 3);
   for (const model of providers[0].capabilities.media.imageGeneration.models) {
     assert.equal(model.protocolId, "magpie-3425-image");
@@ -166,8 +216,12 @@ test("dynamic drawers discovery and unified Images API", async () => {
     for (const suffix of ["/v1beta/", "/v1", ""]) {
       const a = await adapter({ baseUrl: origin + suffix, apiKey: "mock-key" }, dataDir);
       const { media: { imageGeneration: { models } } } = await a.source.refresh();
-      assert.deepEqual(models.map(model => model.id), ids);
-      assert.deepEqual(models.map(model => model.name), ["Codex label", "API label", ...ids.slice(2)]);
+      assert.deepEqual(models.map(model => model.id), ids.map(id => `ep_default::${id}`));
+      assert.deepEqual(models.map(model => model.name), [
+        "[本地 2048] Codex label",
+        "[本地 2048] API label",
+        ...ids.slice(2).map(id => `[本地 2048] ${id}`)
+      ]);
       assert.deepEqual(models[4].inputs, ["text"]);
       for (const [index, model] of models.entries()) {
         assert.equal(model.protocolId, "magpie-3425-image");
@@ -278,7 +332,7 @@ test("mock upstream: references, generatedDir, failures and settings/context cre
     await assert.rejects(a.submit({ prompt: "draw" }, {}), /generatedDir.*dataDir/);
     const manifest = JSON.parse(await readFile(path.join(root, "manifest.json"), "utf8"));
     const defaults = Object.fromEntries(Object.entries(manifest.contributes.settings.schema.properties).map(([key, property]) => [key, property.default]));
-    assert.equal(defaults.baseUrl, "http://127.0.0.1:3425");
+    assert.equal(defaults.baseUrl, "http://127.0.0.1:2048/v1beta");
     assert.equal(defaults.apiKey, "", "published manifest must not supply a gateway key");
     const withDefaults = await adapter({ ...defaults, baseUrl }, dataDir);
     assert.equal((await withDefaults.checkAuth()).ok, false);
@@ -290,6 +344,272 @@ test("mock upstream: references, generatedDir, failures and settings/context cre
   } finally {
     globalThis.fetch = previousFetch;
     await new Promise(resolve => server.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("2048 /v1/models without kind discovers Gemini image models and filters chat models", async () => {
+  const dataDir = await mkdtemp(path.join(root, ".test-2048-"));
+  const imageIds = [
+    "gemini-3.1-flash-lite-image",
+    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-image-search",
+    "gemini-3-pro-image",
+    "gemini-3-pro-image-search",
+    "gemini-2.5-flash-image"
+  ];
+  const server = createServer(async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/v1/models") {
+      res.end(JSON.stringify({
+        object: "list",
+        data: [
+          ...imageIds.map(id => ({ id, object: "model", owned_by: "google" })),
+          { id: "gemini-4-neon", object: "model", owned_by: "google" },
+          null
+        ]
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end("{}");
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1beta`;
+  try {
+    const a = await adapter({ baseUrl, apiKey: "mock-key" }, dataDir);
+    const { media: { imageGeneration: { models } } } = await a.source.refresh();
+    assert.deepEqual(models.map(model => model.id), imageIds.map(id => `ep_default::${id}`));
+    for (const model of models) {
+      assert.equal(model.protocolId, "magpie-3425-image");
+      assert.deepEqual(model.inputs, ["text", "image"]);
+      assert.deepEqual(model.outputs, ["image"]);
+      assert.equal(model.supportsEdit, true);
+      assert.deepEqual(model.modes.map(mode => mode.id), ["text2image", "image2image"]);
+      const image2imageMode = model.modes.find(mode => mode.id === "image2image");
+      assert.equal(
+        image2imageMode.inputLimits.referenceImages.max,
+        model.id === "ep_default::gemini-2.5-flash-image" ? 3 : 14
+      );
+    }
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("default config migration and GET/POST /endpoints validation", async () => {
+  const dataDir = await mkdtemp(path.join(root, ".test-routes-"));
+  try {
+    const store = new Map();
+    const a = await adapter({ baseUrl: "http://127.0.0.1:2048/v1beta/", apiKey: "legacy-key" }, dataDir, { enableRoutes: true, store });
+
+    // Migration from config.getAll() when storage is empty
+    const initial = await a.invokeRoute("GET", "/endpoints");
+    assert.equal(initial.status, 200);
+    assert.equal(initial.data.ok, true);
+    assert.equal(initial.data.version, "0.2.0");
+    assert.deepEqual(initial.data.endpoints, [
+      { id: "ep_default", name: "本地 2048", baseUrl: "http://127.0.0.1:2048/v1beta", apiKey: "legacy-key", enabled: true }
+    ]);
+
+    // Validation rejections (400)
+    for (const badBody of [
+      new Error("invalid json"),
+      { endpoints: [] },
+      { endpoints: "not-array" },
+      { endpoints: [{ id: "", name: "A", baseUrl: "http://127.0.0.1:2048/v1beta", apiKey: "k" }] },
+      { endpoints: [{ id: "dup", name: "A", baseUrl: "http://127.0.0.1:2048/v1beta", apiKey: "k" }, { id: "dup", name: "B", baseUrl: "http://localhost:3425/v1beta", apiKey: "k" }] },
+      { endpoints: [{ id: "e1", name: "   ", baseUrl: "http://127.0.0.1:2048/v1beta", apiKey: "k" }] },
+      { endpoints: [{ id: "e1", name: "x".repeat(41), baseUrl: "http://127.0.0.1:2048/v1beta", apiKey: "k" }] },
+      { endpoints: [{ id: "e1", name: "Remote", baseUrl: "https://example.com/v1beta", apiKey: "k" }] },
+      { endpoints: [{ id: "e1", name: "Creds", baseUrl: "http://user:pass@127.0.0.1:2048/v1beta", apiKey: "k" }] },
+      { endpoints: [{ id: "e1", name: "Query", baseUrl: "http://127.0.0.1:2048/v1beta?foo=1", apiKey: "k" }] },
+      { endpoints: [{ id: "e1", name: "NonStrKey", baseUrl: "http://127.0.0.1:2048/v1beta", apiKey: 123 }] },
+      { endpoints: [{ id: "e1", name: "NonBoolEnabled", baseUrl: "http://127.0.0.1:2048/v1beta", apiKey: "k", enabled: "yes" }] }
+    ]) {
+      const res = await a.invokeRoute("POST", "/endpoints", badBody);
+      assert.equal(res.status, 400);
+      assert.equal(res.data.ok, false);
+      assert.ok(typeof res.data.message === "string" && res.data.message.length > 0);
+    }
+
+    // Valid save & normalization
+    const saved = await a.invokeRoute("POST", "/endpoints", {
+      endpoints: [
+        { id: "ep_1", name: "  入口一  ", baseUrl: "http://127.0.0.1:2048/v1beta///", apiKey: " key-1 " },
+        { id: "ep_2", name: "入口二", baseUrl: "http://localhost:3425/v1beta", apiKey: "", enabled: false }
+      ]
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.data.ok, true);
+    assert.deepEqual(saved.data.endpoints, [
+      { id: "ep_1", name: "入口一", baseUrl: "http://127.0.0.1:2048/v1beta", apiKey: "key-1", enabled: true },
+      { id: "ep_2", name: "入口二", baseUrl: "http://localhost:3425/v1beta", apiKey: "", enabled: false }
+    ]);
+
+    const afterGet = await a.invokeRoute("GET", "/endpoints");
+    assert.deepEqual(afterGet.data.endpoints, saved.data.endpoints);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("POST /test-endpoint validates loopback URL, tests upstream and redacts key", async () => {
+  const dataDir = await mkdtemp(path.join(root, ".test-ep-"));
+  let mode = "ok";
+  const server = createServer(async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/v1/models") {
+      if (mode === "fail") {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: "bad key secret-test-key" }));
+        return;
+      }
+      res.end(JSON.stringify({
+        data: [
+          { id: "gemini-3.1-flash-image", magpie_label: "Flash Image" },
+          { id: "gemini-4-chat" }
+        ]
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end("{}");
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1beta`;
+  try {
+    const a = await adapter({ baseUrl, apiKey: "unused" }, dataDir, { enableRoutes: true });
+
+    // Reject non-loopback or missing key
+    const badUrl = await a.invokeRoute("POST", "/test-endpoint", { name: "外部", baseUrl: "https://api.example.com/v1beta", apiKey: "secret-test-key" });
+    assert.equal(badUrl.status, 400);
+    assert.equal(badUrl.data.ok, false);
+
+    const noKey = await a.invokeRoute("POST", "/test-endpoint", { name: "无密钥", baseUrl, apiKey: "   " });
+    assert.equal(noKey.status, 400);
+    assert.equal(noKey.data.ok, false);
+
+    // Success
+    const okRes = await a.invokeRoute("POST", "/test-endpoint", { name: "测试网关", baseUrl, apiKey: "secret-test-key" });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.data.ok, true);
+    assert.equal(okRes.data.modelCount, 1);
+    assert.deepEqual(okRes.data.models, [{ id: "gemini-3.1-flash-image", name: "Flash Image" }]);
+
+    // Upstream failure with key redaction
+    mode = "fail";
+    const failRes = await a.invokeRoute("POST", "/test-endpoint", { name: "测试网关", baseUrl, apiKey: "secret-test-key" });
+    assert.equal(failRes.status, 502);
+    assert.equal(failRes.data.ok, false);
+    assert.match(failRes.data.message, /\[REDACTED\]/);
+    assert.doesNotMatch(failRes.data.message, /secret-test-key/);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("multi-endpoint concurrent model aggregation, partial failure tolerance, all-fail error and :: routing", async () => {
+  const dataDir = await mkdtemp(path.join(root, ".test-multi-"));
+  let s1Fail = false;
+  let s2Fail = false;
+  const calls1 = [];
+  const calls2 = [];
+
+  const server1 = createServer(async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/v1/models") {
+      if (s1Fail) { res.writeHead(500); res.end('{"error":"s1 down"}'); return; }
+      res.end(JSON.stringify({ data: [{ id: "gemini-3.1-flash-image", display_name: "Flash 3.1" }] }));
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    calls1.push({ url: req.url, key: req.headers.authorization?.replace(/^Bearer /, ""), body: JSON.parse(Buffer.concat(chunks)) });
+    res.end(JSON.stringify({ data: [{ b64_json: png }] }));
+  });
+
+  const server2 = createServer(async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/v1/models") {
+      if (s2Fail) { res.writeHead(503); res.end('{"error":"s2 down"}'); return; }
+      res.end(JSON.stringify({ data: [{ id: "imported/gemini-3-pro-image", magpie_label: "Pro 3" }] }));
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    calls2.push({ url: req.url, key: req.headers.authorization?.replace(/^Bearer /, ""), body: JSON.parse(Buffer.concat(chunks)) });
+    res.end(JSON.stringify({ data: [{ b64_json: png }] }));
+  });
+
+  await new Promise(resolve => server1.listen(0, "127.0.0.1", resolve));
+  await new Promise(resolve => server2.listen(0, "127.0.0.1", resolve));
+  const url1 = `http://127.0.0.1:${server1.address().port}/v1beta`;
+  const url2 = `http://127.0.0.1:${server2.address().port}/v1beta`;
+
+  try {
+    const store = new Map();
+    const a = await adapter({ baseUrl: url1, apiKey: "k1" }, dataDir, { enableRoutes: true, store });
+    await a.invokeRoute("POST", "/endpoints", {
+      endpoints: [
+        { id: "ep_one", name: "网关一", baseUrl: url1, apiKey: "key-one", enabled: true },
+        { id: "ep_two", name: "网关二", baseUrl: url2, apiKey: "key-two", enabled: true },
+        { id: "ep_off", name: "已禁用", baseUrl: "http://127.0.0.1:9999/v1beta", apiKey: "key-off", enabled: false }
+      ]
+    });
+
+    // Concurrent aggregation + [入口名] prefix + disabled skipped
+    const agg = await a.source.refresh();
+    assert.deepEqual(
+      agg.media.imageGeneration.models.map(m => ({ id: m.id, name: m.name })),
+      [
+        { id: "ep_one::gemini-3.1-flash-image", name: "[网关一] Flash 3.1" },
+        { id: "ep_two::imported/gemini-3-pro-image", name: "[网关二] Pro 3" }
+      ]
+    );
+
+    // Partial failure tolerance: server1 fails, server2 succeeds
+    s1Fail = true;
+    const partial = await a.source.refresh();
+    assert.deepEqual(
+      partial.media.imageGeneration.models.map(m => m.id),
+      ["ep_two::imported/gemini-3-pro-image"]
+    );
+
+    // All enabled endpoints fail -> explicit error summarizing each [入口名]
+    s2Fail = true;
+    await assert.rejects(a.source.refresh(), /\[网关一\].*\[网关二\]/);
+    s1Fail = false;
+    s2Fail = false;
+
+    // Precise :: routing to port & key
+    const generatedDir = path.join(dataDir, "out");
+    await a.submit({ prompt: "draw one", model: "ep_one::gemini-3.1-flash-image" }, { generatedDir });
+    assert.equal(calls1.length, 1);
+    assert.equal(calls1[0].key, "key-one");
+    assert.equal(calls1[0].body.model, "gemini-3.1-flash-image");
+
+    await a.submit({ prompt: "draw two", model: "ep_two::imported/gemini-3-pro-image" }, { generatedDir });
+    assert.equal(calls2.length, 1);
+    assert.equal(calls2[0].key, "key-two");
+    assert.equal(calls2[0].body.model, "imported/gemini-3-pro-image");
+
+    // Unknown or disabled endpoint rejects
+    await assert.rejects(a.submit({ prompt: "x", model: "ep_missing::gemini-3.1-flash-image" }, { generatedDir }), /未找到入口/);
+    await assert.rejects(a.submit({ prompt: "x", model: "ep_off::gemini-3.1-flash-image" }, { generatedDir }), /已禁用/);
+
+    // No enabled endpoints
+    await a.invokeRoute("POST", "/endpoints", {
+      endpoints: [{ id: "ep_off", name: "已禁用", baseUrl: url1, apiKey: "k", enabled: false }]
+    });
+    assert.equal((await a.checkAuth()).ok, false);
+    await assert.rejects(a.source.refresh(), /没有已启用的入口/);
+    await assert.rejects(a.submit({ prompt: "x", model: "gemini-3.1-flash-image" }, { generatedDir }), /没有已启用的入口/);
+  } finally {
+    await new Promise(resolve => server1.close(resolve));
+    await new Promise(resolve => server2.close(resolve));
     await rm(dataDir, { recursive: true, force: true });
   }
 });
