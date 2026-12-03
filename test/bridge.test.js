@@ -23,6 +23,18 @@ async function adapter(settings, dataDir, options = {}) {
   let result, source;
   const store = options.store ?? new Map();
   const routeHandlers = new Map();
+  const resourceCalls = [];
+  const mockResources = options.disableResources
+    ? undefined
+    : (options.resources ?? {
+        read: async ref => {
+          resourceCalls.push(structuredClone(ref));
+          if (ref?.kind === "local-file") {
+            return { bytes: await readFile(ref.path) };
+          }
+          throw new Error(`Unexpected resource ref: ${JSON.stringify(ref)}`);
+        }
+      });
   const mockRoutes = options.enableRoutes
     ? {
         register: registrar => {
@@ -41,6 +53,7 @@ async function adapter(settings, dataDir, options = {}) {
     dataDir, bus: { request: async () => { throw new Error("Unexpected bus request"); } },
     config: { getAll: async () => settings }, models: {}, tools: {}, hooks: {}, providers: {},
     ...(mockRoutes ? { routes: mockRoutes } : {}),
+    ...(mockResources ? { resources: mockResources } : {}),
     storage: {
       global: {
         get: async key => store.get(key),
@@ -75,7 +88,7 @@ async function adapter(settings, dataDir, options = {}) {
     await handler(c);
     return { status: responseStatus, data: responseData };
   }
-  return { ...result, source, store, invokeRoute };
+  return { ...result, source, store, invokeRoute, resourceCalls };
 }
 
 test("published defaults and settings labels are sanitized", async () => {
@@ -134,7 +147,9 @@ test("release tree contains no private identifiers, keys or temporary files", as
 test("runtime has no global credential filesystem fallback", async () => {
   const source = await readFile(path.join(root, "index.js"), "utf8");
   assert.doesNotMatch(source, /provider-catalog|HANAKO_HOME|findKey/);
-  assert.equal((source.match(/await readFile\(/g) || []).length, 1, "only local reference-image reading remains");
+  assert.doesNotMatch(source, /\breadFile\b/, "index.js must not import or call node:fs readFile");
+  const manifest = JSON.parse(await readFile(path.join(root, "manifest.json"), "utf8"));
+  assert.ok(manifest.capabilities.includes("app/resources.read"), "manifest must declare app/resources.read");
 });
 
 test("network uses only SDK fetch with serializable bounds and localhost permission", async () => {
@@ -305,6 +320,7 @@ test("mock upstream: references, generatedDir, failures and settings/context cre
     await writeFile(reference, Buffer.from(png, "base64"));
     await a.submit({ prompt: "edit", image: reference }, { dataDir });
     assert.equal(received.body.contents[0].parts.length, 2);
+    assert.ok(a.resourceCalls.some(call => call.kind === "local-file" && call.path === reference));
     await a.submit({ prompt: "edit URL", image: `${baseUrl}/reference.png` }, { dataDir });
     assert.equal(received.body.contents[0].parts[1].inlineData.data, png);
     assert.ok(networkCalls.some(call => call.init.method === "GET"));
@@ -610,6 +626,99 @@ test("multi-endpoint concurrent model aggregation, partial failure tolerance, al
   } finally {
     await new Promise(resolve => server1.close(resolve));
     await new Promise(resolve => server2.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("referenceImages compatibility, sdk.resources.read (local-file & session-file), magic-byte MIME and fail-fast", async () => {
+  const dataDir = await mkdtemp(path.join(root, ".test-refs-"));
+  let received;
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received = { url: req.url, body: JSON.parse(Buffer.concat(chunks)) };
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: png } }] } }] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1beta`;
+
+  const pngBytes = Buffer.from(png, "base64");
+  const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const webpBytes = Buffer.from("RIFF\x00\x00\x00\x00WEBP", "ascii");
+  const gifBytes = Buffer.from("GIF89a\x01\x00", "ascii");
+  const avifBytes = Buffer.from("\x00\x00\x00\x18ftypavif\x00\x00\x00\x00", "ascii");
+
+  const resourceCalls = [];
+  const resources = {
+    read: async ref => {
+      resourceCalls.push(structuredClone(ref));
+      if (ref.kind === "local-file") {
+        return { content: (await readFile(ref.path)).toString("base64") };
+      }
+      if (ref.kind === "session-file") {
+        const map = {
+          "sf-png": { type: "Buffer", data: [...pngBytes] },
+          "sf-jpeg": { data: new Uint8Array(jpegBytes) },
+          "sf-webp": { bytes: webpBytes },
+          "sf-gif": gifBytes,
+          "sf-avif": { content: avifBytes.toString("base64") }
+        };
+        return map[ref.fileId];
+      }
+      throw new Error(`Unexpected kind: ${ref.kind}`);
+    }
+  };
+
+  try {
+    const generatedDir = path.join(dataDir, "generated");
+    const localNoExt = path.join(dataDir, "upload_blob");
+    await writeFile(localNoExt, pngBytes);
+
+    const a = await adapter({ baseUrl, apiKey: "mock-key" }, dataDir, { resources });
+
+    await a.submit({
+      prompt: "combine",
+      model: "gemini-3.1-flash-image",
+      image: { kind: "local-file", path: localNoExt },
+      referenceImages: [
+        { kind: "local-file", path: localNoExt },
+        { kind: "session-file", fileId: "sf-png" },
+        { kind: "session-file", fileId: "sf-jpeg" },
+        { kind: "session-file", fileId: "sf-webp" },
+        { kind: "session-file", fileId: "sf-gif" },
+        { kind: "session-file", fileId: "sf-avif" },
+        { bytes: pngBytes, mimeType: "image/png" },
+        jpegBytes
+      ]
+    }, { generatedDir, sessionId: "sess-42" });
+
+    const parts = received.body.contents[0].parts;
+    assert.equal(parts.length, 9, "1 prompt + 8 deduplicated reference images");
+    assert.deepEqual(
+      parts.slice(1).map(p => p.inlineData.mimeType),
+      ["image/png", "image/png", "image/jpeg", "image/webp", "image/gif", "image/avif", "image/png", "image/jpeg"]
+    );
+    assert.deepEqual(resourceCalls, [
+      { kind: "local-file", path: localNoExt },
+      { kind: "session-file", fileId: "sf-png", sessionId: "sess-42" },
+      { kind: "session-file", fileId: "sf-jpeg", sessionId: "sess-42" },
+      { kind: "session-file", fileId: "sf-webp", sessionId: "sess-42" },
+      { kind: "session-file", fileId: "sf-gif", sessionId: "sess-42" },
+      { kind: "session-file", fileId: "sf-avif", sessionId: "sess-42" }
+    ]);
+
+    const noRes = await adapter({ baseUrl, apiKey: "mock-key" }, dataDir, { disableResources: true });
+    await assert.rejects(
+      noRes.submit({ prompt: "x", referenceImages: [localNoExt] }, { generatedDir }),
+      /sdk\.resources\.read is unavailable/
+    );
+    await assert.rejects(
+      noRes.submit({ prompt: "x", referenceImages: [{ kind: "session-file", fileId: "sf-png" }] }, { generatedDir }),
+      /sdk\.resources\.read is unavailable/
+    );
+  } finally {
+    await new Promise(resolve => server.close(resolve));
     await rm(dataDir, { recursive: true, force: true });
   }
 });

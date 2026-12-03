@@ -7,7 +7,7 @@
   "entry": "index.js",
   "icon": "assets/icon.svg",
   "minAppVersion": "0.1013.0",
-  "capabilities": ["app/media.provide"],
+  "capabilities": ["app/media.provide", "app/resources.read"],
   "network": {
     "allowLocalhost": true,
     "allowedHosts": ["127.0.0.1", "localhost"],

@@ -1,5 +1,5 @@
 import { defineApp } from "./sdk/app-contract/server-client.js";
-import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
@@ -109,14 +109,114 @@ async function responseBytes(response) {
   return Buffer.concat(chunks);
 }
 
-async function referencePart(reference, sdk) {
+function detectImageMime(bytes) {
+  if (!bytes || bytes.length < 4) return undefined;
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  if (bytes.length >= 6) {
+    const header6 = bytes.subarray(0, 6).toString("ascii");
+    if (header6 === "GIF87a" || header6 === "GIF89a") return "image/gif";
+  }
+  if (bytes.length >= 12 && bytes.subarray(4, 12).toString("ascii") === "ftypavif") return "image/avif";
+  return undefined;
+}
+
+function mimeFromPath(filePath) {
+  if (typeof filePath !== "string" || !filePath) return undefined;
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".jpeg") return "image/jpeg";
+  return Object.keys(EXTENSIONS).find(key => EXTENSIONS[key] === ext);
+}
+
+function extractResourceBytes(res) {
+  if (res == null) throw new Error("Resource response is empty");
+  if (Buffer.isBuffer(res)) return res;
+  if (res instanceof Uint8Array) return Buffer.from(res.buffer, res.byteOffset, res.byteLength);
+  if (res instanceof ArrayBuffer) return Buffer.from(res);
+  if (Array.isArray(res)) return Buffer.from(res);
+  if (typeof res === "string") {
+    const normalized = res.replace(/^data:[^;]+;base64,/, "").replace(/\s/g, "");
+    if (!normalized || normalized.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
+      throw new Error("Invalid base64 resource content");
+    }
+    return Buffer.from(normalized, "base64");
+  }
+  if (typeof res === "object") {
+    if (res.type === "Buffer" && Array.isArray(res.data)) return Buffer.from(res.data);
+    if (res.bytes !== undefined) return extractResourceBytes(res.bytes);
+    if (res.content !== undefined) return extractResourceBytes(res.content);
+    if (res.data !== undefined) return extractResourceBytes(res.data);
+  }
+  throw new Error("Unsupported resource payload format");
+}
+
+function collectReferences(params) {
+  const raw = [
+    ...(params.image == null ? [] : Array.isArray(params.image) ? params.image : [params.image]),
+    ...(params.referenceImages == null ? [] : Array.isArray(params.referenceImages) ? params.referenceImages : [params.referenceImages])
+  ].filter(item => item != null);
+  const seen = new Set();
+  const references = [];
+  for (const item of raw) {
+    const key = typeof item === "string"
+      ? `str:${item}`
+      : item && typeof item === "object"
+        ? item.kind === "session-file" && item.fileId
+          ? `session-file:${item.fileId}:${item.sessionId || ""}`
+          : item.path
+            ? `path:${item.path}`
+            : item.url
+              ? `url:${item.url}`
+              : item
+        : item;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    references.push(item);
+  }
+  return references;
+}
+
+async function referencePart(reference, sdk, submitCtx) {
   const inline = reference?.inlineData || reference?.inline_data;
   if (inline) {
     const mimeType = inline.mimeType || inline.mime_type;
     return { inlineData: { mimeType, data: decodeImage(inline.data, mimeType).toString("base64") } };
   }
-  const source = typeof reference === "string" ? reference : reference?.path || reference?.url;
-  if (typeof source !== "string") throw new Error("Reference image must be a path, data URL, loopback URL or inlineData");
+  if (Buffer.isBuffer(reference) || reference instanceof Uint8Array) {
+    const bytes = extractResourceBytes(reference);
+    const mimeType = detectImageMime(bytes);
+    return { inlineData: { mimeType, data: decodeImage(bytes.toString("base64"), mimeType).toString("base64") } };
+  }
+  if (reference && typeof reference === "object" && reference.bytes != null) {
+    const bytes = extractResourceBytes(reference.bytes);
+    const mimeType = reference.mimeType || reference.mime || detectImageMime(bytes);
+    return { inlineData: { mimeType, data: decodeImage(bytes.toString("base64"), mimeType).toString("base64") } };
+  }
+  if (reference && typeof reference === "object" && reference.kind === "session-file") {
+    if (typeof reference.fileId !== "string" || !reference.fileId.trim()) {
+      throw new Error("Reference session-file must include a non-empty fileId");
+    }
+    if (typeof sdk?.resources?.read !== "function") {
+      throw new Error("sdk.resources.read is unavailable: 无法读取 session-file 参考图");
+    }
+    const sessionId = reference.sessionId || submitCtx?.sessionId;
+    const ref = {
+      kind: "session-file",
+      fileId: reference.fileId,
+      ...(sessionId ? { sessionId } : {})
+    };
+    const res = await sdk.resources.read(ref);
+    const bytes = extractResourceBytes(res);
+    const mimeType = res?.mimeType || res?.mime || reference?.mimeType || reference?.mime || mimeFromPath(res?.path || res?.filename || reference?.path) || detectImageMime(bytes);
+    return { inlineData: { mimeType, data: decodeImage(bytes.toString("base64"), mimeType).toString("base64") } };
+  }
+  const source = typeof reference === "string"
+    ? reference
+    : reference?.kind === "local-file"
+      ? reference.path
+      : reference?.path || reference?.url;
+  if (typeof source !== "string") throw new Error("Reference image must be a path, data URL, loopback URL, session-file, bytes or inlineData");
   if (source.startsWith("data:")) {
     const match = /^data:([^;,]+);base64,([\s\S]+)$/.exec(source);
     if (!match) throw new Error("Invalid reference image data URL");
@@ -129,12 +229,15 @@ async function referencePart(reference, sdk) {
     const response = await sdk.network.fetch(url.href, { method: "GET", redirect: "error", timeoutMs: 30000, maxResponseBytes: LIMIT });
     if (!response.ok) throw new Error(`Reference image HTTP ${response.status}: ${(await responseBytes(response)).toString("utf8").slice(0, 2000)}`);
     bytes = await responseBytes(response);
-    mimeType = response.headers.get("content-type")?.split(";")[0].trim();
+    mimeType = response.headers.get("content-type")?.split(";")[0].trim() || detectImageMime(bytes);
   } else {
     if (!path.isAbsolute(source)) throw new Error("Reference image path must be absolute");
-    bytes = await readFile(source);
-    mimeType = Object.keys(EXTENSIONS).find(key => EXTENSIONS[key] === path.extname(source).toLowerCase());
-    if (path.extname(source).toLowerCase() === ".jpeg") mimeType = "image/jpeg";
+    if (typeof sdk?.resources?.read !== "function") {
+      throw new Error("sdk.resources.read is unavailable: 无法读取本地参考图");
+    }
+    const res = await sdk.resources.read({ kind: "local-file", path: source });
+    bytes = extractResourceBytes(res);
+    mimeType = res?.mimeType || res?.mime || reference?.mimeType || reference?.mime || mimeFromPath(source) || detectImageMime(bytes);
   }
   return { inlineData: { mimeType, data: decodeImage(bytes.toString("base64"), mimeType).toString("base64") } };
 }
@@ -289,13 +392,13 @@ export default defineApp(async sdk => {
     if (typeof params.prompt !== "string" || !params.prompt.trim()) throw new Error(`生图桥接 [${endpoint.name}] prompt must be a non-empty string`);
     const directory = submitCtx?.generatedDir || (submitCtx?.dataDir ? path.join(submitCtx.dataDir, "generated") : null);
     if (typeof directory !== "string" || !path.isAbsolute(directory)) throw new Error(`生图桥接 [${endpoint.name}] submitCtx.generatedDir or absolute submitCtx.dataDir is required`);
-    const references = params.image == null ? [] : Array.isArray(params.image) ? params.image : [params.image];
+    const references = collectReferences(params);
     const modelId = model.replace(/^(?:imported|ai-studio)\//, "");
     const useGemini = references.length > 0 && (!model.includes("/") || /^(?:gemini|nano-banana)/i.test(modelId));
     const maxReferences = modelId === "gemini-2.5-flash-image" ? 3 : 14;
     if (references.length > maxReferences) throw new Error(`Model ${model} supports at most ${maxReferences} reference images`);
     const parts = [{ text: params.prompt }];
-    for (const reference of references) parts.push(await referencePart(reference, sdk));
+    for (const reference of references) parts.push(await referencePart(reference, sdk, submitCtx));
     const imageConfig = {};
     const ratio = params.aspect_ratio || params.aspectRatio || params.ratio;
     if (ratio) {
