@@ -722,3 +722,44 @@ test("referenceImages compatibility, sdk.resources.read (local-file & session-fi
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("auto size/resolution/ratio omitted, lowercase resolution normalized, invalid rejected", async () => {
+  const dataDir = await mkdtemp(path.join(root, ".test-auto-norm-"));
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks)) });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: png } }] } }] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1beta`;
+  const pngBytes = Buffer.from(png, "base64");
+
+  try {
+    const generatedDir = path.join(dataDir, "generated");
+    const a = await adapter({ baseUrl, apiKey: "mock-key" }, dataDir);
+    const baseParams = { prompt: "draw", model: "gemini-3.1-flash-image", image: pngBytes };
+
+    await a.submit({ ...baseParams, size: "auto", resolution: "auto", ratio: "auto" }, { generatedDir });
+    assert.equal(requests.at(-1).body.generationConfig.imageConfig, undefined);
+
+    await a.submit({ ...baseParams, resolution: "2k" }, { generatedDir });
+    assert.deepEqual(requests.at(-1).body.generationConfig.imageConfig, { imageSize: "2K" });
+
+    await a.submit({ ...baseParams, size: "auto", resolution: "1k", ratio: "16:9" }, { generatedDir });
+    assert.deepEqual(requests.at(-1).body.generationConfig.imageConfig, { aspectRatio: "16:9", imageSize: "1K" });
+
+    await a.submit({ ...baseParams, size: "1k", resolution: "1K" }, { generatedDir });
+    assert.deepEqual(requests.at(-1).body.generationConfig.imageConfig, { imageSize: "1K" });
+
+    await assert.rejects(a.submit({ ...baseParams, size: "invalid" }, { generatedDir }), /Unsupported image size: invalid/);
+    await assert.rejects(a.submit({ ...baseParams, size: "999x999" }, { generatedDir }), /Unsupported image size: 999x999/);
+    await assert.rejects(a.submit({ ...baseParams, ratio: "5:4" }, { generatedDir }), /Unsupported aspect ratio: 5:4/);
+    await assert.rejects(a.submit({ ...baseParams, size: "1k", resolution: "2k" }, { generatedDir }), /Conflicting image size and resolution/);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});

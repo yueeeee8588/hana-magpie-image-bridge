@@ -10,6 +10,14 @@ const RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"];
 const RESOLUTIONS = ["512", "1K", "2K", "4K"];
 const EXTENSIONS = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/avif": ".avif" };
 
+function normalizeResolution(value) {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.toLowerCase() === "auto") return undefined;
+  return /^(\d+)k$/i.test(trimmed) ? trimmed.toUpperCase() : trimmed;
+}
+
 function validateBaseUrl(rawUrl, label = "入口") {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) {
     throw new Error(`${label} baseUrl 不能为空`);
@@ -400,16 +408,19 @@ export default defineApp(async sdk => {
     const parts = [{ text: params.prompt }];
     for (const reference of references) parts.push(await referencePart(reference, sdk, submitCtx));
     const imageConfig = {};
-    const ratio = params.aspect_ratio || params.aspectRatio || params.ratio;
+    const rawRatio = params.aspect_ratio || params.aspectRatio || params.ratio;
+    const ratio = typeof rawRatio === "string" && rawRatio.trim().toLowerCase() === "auto" ? undefined : rawRatio;
     if (ratio) {
       if (!RATIOS.includes(ratio)) throw new Error(`Unsupported aspect ratio: ${ratio}`);
       imageConfig.aspectRatio = ratio;
     }
-    if (params.size && params.resolution && params.size !== params.resolution) throw new Error("Conflicting image size and resolution");
-    const size = params.size || params.resolution;
-    if (size) {
-      if (!RESOLUTIONS.includes(size)) throw new Error(`Unsupported image size: ${size}`);
-      imageConfig.imageSize = size;
+    const size = normalizeResolution(params.size);
+    const resolution = normalizeResolution(params.resolution);
+    if (size && resolution && size !== resolution) throw new Error("Conflicting image size and resolution");
+    const finalSize = size || resolution;
+    if (finalSize) {
+      if (!RESOLUTIONS.includes(finalSize)) throw new Error(`Unsupported image size: ${finalSize}`);
+      imageConfig.imageSize = finalSize;
     }
     const ratioToSize = { "1:1": "1024x1024", "16:9": "1536x864", "9:16": "864x1536", "4:3": "1536x1152", "3:4": "1152x1536", "3:2": "1536x1024", "2:3": "1024x1536", "21:9": "1792x768" };
     const body = useGemini
